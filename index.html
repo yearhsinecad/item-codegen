@@ -28,12 +28,15 @@ button.ghost{background:transparent;color:var(--accent);border:1px solid var(--l
 .code{font:600 26px/1.3 ui-monospace,Menlo,monospace;letter-spacing:.5px;word-break:break-all;font-variant-numeric:tabular-nums}
 .hash{font:12px/1.5 ui-monospace,Menlo,monospace;word-break:break-all}
 ol{margin:0;padding-left:20px;font-size:14px}
+dl{margin:0;display:grid;grid-template-columns:auto 1fr;gap:4px 12px;font-size:14px}
+dt{color:var(--sub)}dd{margin:0;word-break:break-all}
+h2{font-size:16px;margin:0}
 [hidden]{display:none!important}
 </style>
 </head>
 <body>
 <main>
-<div><h1>品項編碼取號</h1><p class="sub">登義內部工具。取號後仍要到 Ragic 主表與 ECOUNT 搜尋確認查無，再建檔。</p></div>
+<div><h1>品項編碼取號</h1><p class="sub">登義內部工具。取號後可在同一頁直接建到品項主表。</p></div>
 <div id="state" class="msg" role="status">載入中…</div>
 
 <section id="form" class="card" hidden>
@@ -51,8 +54,38 @@ ol{margin:0;padding-left:20px;font-size:14px}
  <p class="sub" id="doneGrp"></p>
  <div class="code" id="code"></div>
  <button id="copy" class="ghost">複製編碼</button>
- <ol><li>到 Ragic 主表搜尋這個編碼，要查無。</li><li>到 ECOUNT 品項搜尋，要查無。產品再查 A1、SHOPLINE。</li><li>查無才建檔；有查到請回報，不要自己改號。</li></ol>
- <button id="again">再取一個</button>
+ <ol id="manual"><li>到 Ragic 主表搜尋這個編碼，要查無。</li><li>到 ECOUNT 品項搜尋，要查無。產品再查 A1、SHOPLINE。</li><li>查無才建檔；有查到請回報，不要自己改號。</li></ol>
+ <button id="again" class="ghost">再取一個</button>
+</section>
+
+<section id="build" class="card" hidden>
+ <h2>建到品項主表</h2>
+ <p class="sub">只能替剛取的這個編碼建檔。編碼已存在時系統不會重複建。目前只開放指定人員使用。</p>
+ <label>品項名稱<input id="bName" autocomplete="off" maxlength="80" placeholder="必填，例：茶糖-桂花烏龍-V1"></label>
+ <div class="row">
+  <label>品項類型<select id="bType"></select></label>
+  <label>單位<select id="bUnit"></select></label>
+ </div>
+ <label>規格資訊<input id="bSpec" autocomplete="off" maxlength="60" placeholder="選填，例：90g/袋"></label>
+ <label>產地<input id="bOrigin" autocomplete="off" maxlength="30" placeholder="選填，例：台灣"></label>
+ <label id="bSeriesBox">系列名稱<select id="bSeries"></select></label>
+ <label id="bSpuBox">商品貨號<input id="bSpu" autocomplete="off" maxlength="7" inputmode="text" placeholder="必填，三碼-三碼，例：301-002"><span class="next">只能填已發出的商品貨號。要開新貨號請先到上面取「商品貨號」。</span></label>
+ <button id="bPreview" disabled>看預覽</button>
+</section>
+
+<section id="confirm" class="card" hidden>
+ <h2>確認後建檔</h2>
+ <dl id="pv"></dl>
+ <p class="sub">四個發布開關一律設為 No，建好後不會自動送到 SHOPLINE、ECOUNT、A1。不會設定：入庫／出庫單價、成本、供應商、生產廠區、庫存廠區、生產流程、使用狀態，這些請在 Ragic 填或用匯入檔補。</p>
+ <button id="bGo">確認建檔</button>
+ <button id="bBack" class="ghost">回去修改</button>
+</section>
+
+<section id="built" class="card" hidden>
+ <h2>已建到品項主表</h2>
+ <dl id="bv"></dl>
+ <p class="sub" id="bNote"></p>
+ <button id="again2">再取一個</button>
 </section>
 
 <section id="me" class="card" hidden>
@@ -66,6 +99,8 @@ ol{margin:0;padding-left:20px;font-size:14px}
 <script src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
 <script>
 // 設定：這三個值都不是機密。頁面不含任何品項資料或金鑰。
+// build.api 留空＝建檔區不顯示（流程未啟用前保持留空）。三個選單不寫在頁面，由後端從編碼代碼字典表讀出。
+const BUILD={api:'https://hqn8n.dengyi.link/webhook/item-build-78uweb3mbhwvhr8nssxzirn7iw'};let MENU=null;
 const CFG={liff:'2012800285-EYq631ME',api:'https://hqn8n.dengyi.link/webhook/item-codegen-1afok2x53hc79kk9h18soa',client:'item-codegen-web-1'};
 const $=id=>document.getElementById(id);
 const TAIL={'產品':[['1','1 常溫'],['2','2 冷藏']],'E-資產設備':[['0','0 一般'],['1','1 可維修'],['2','2 需定期校正保養']]};
@@ -73,15 +108,16 @@ const TAIL_DEF=[['0','0 常溫無效期'],['1','1'],['2','2']];
 const SPEC=['','PC','PAK','G','KG','TKG'];
 const NEED_SPEC=c=>c==='A-原料'||c==='B-半成品';
 const NO_TAIL=c=>c==='商品貨號';
-let idt='',groups=[],busy=false;
+let idt='',groups=[],busy=false,last=null;
 
 function say(text,kind){const s=$('state');s.textContent=text;s.className='msg'+(kind?' '+kind:'');s.hidden=!text}
-async function call(path,body){
- let r;try{r=await fetch(CFG.api+'/'+path,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'p='+encodeURIComponent(JSON.stringify(Object.assign({client:CFG.client,idt},body||{})))})}
- catch(e){throw new Error('連不到取號系統。沒有取到號，請稍後再試；持續發生請回報。')}
+async function call(path,body,base,what){
+ what=what||'取到號';
+ let r;try{r=await fetch((base||CFG.api)+'/'+path,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'p='+encodeURIComponent(JSON.stringify(Object.assign({client:CFG.client,idt},body||{})))})}
+ catch(e){const x=new Error(what==='建檔'?'連線中斷，不確定有沒有建成。請不要重按，先到 Ragic 主表搜尋這個編碼；查無再回報。':'連不到取號系統。沒有取到號，請稍後再試；持續發生請回報。');x.net=true;throw x}
  let j=null;try{j=await r.json()}catch(e){}
  if(r.status===401||r.status===403){const e=new Error('沒有取號權限，或登入已過期。請關閉後重新開啟。');e.auth=true;throw e}
- if(!r.ok||!j||!j.ok)throw new Error((j&&j.msg)||'系統忙碌或連線失敗（'+r.status+'）。沒有取到號，可以再試一次。');
+ if(!r.ok||!j||!j.ok)throw new Error((j&&j.msg)||(what==='建檔'?'系統忙碌或連線失敗（'+r.status+'）。請先到 Ragic 主表搜尋這個編碼確認有沒有建成，不要直接重按。':'系統忙碌或連線失敗（'+r.status+'）。沒有取到號，可以再試一次。'));
  return j}
 function rid(key){ // 同一組參數重送時沿用同一個請求編號，後端據此不重複取號
  let m={};try{m=JSON.parse(sessionStorage.getItem('rid')||'{}')}catch(e){}
@@ -98,18 +134,50 @@ function check(){$('go').disabled=busy||!$('grp').value||!$('req').value.trim()}
 async function take(){
  if(busy)return;busy=true;check();say('取號中…');
  const c=$('cat').value,p={group:$('grp').value,tail:NO_TAIL(c)?'':$('tail').value,spec:(c==='產品'||NO_TAIL(c))?'':$('spec').value,form:$('req').value.trim()};
- try{const j=await call('take',Object.assign({rid:rid(JSON.stringify(p))},p));
-  clearRid();$('code').textContent=j.code;$('doneGrp').textContent='組別 '+j.group+'｜申請單 '+p.form;
-  $('form').hidden=true;$('done').hidden=false;say('已取號並寫回水位表。','ok')}
+ try{const tr=rid(JSON.stringify(p));const j=await call('take',Object.assign({rid:tr},p));
+  clearRid();last={code:j.code,group:j.group,cat:c,takeRid:tr,form:p.form};$('code').textContent=j.code;$('doneGrp').textContent='組別 '+j.group+'｜申請單 '+p.form;
+  $('form').hidden=true;$('done').hidden=false;say('已取號並寫回水位表。','ok');openBuild()}
  catch(e){say(e.message,'bad')}
  busy=false;check()}
-async function load(){say('讀取組別…');try{const j=await call('groups');groups=j.groups||[];drawCat();$('form').hidden=false;$('done').hidden=true;$('showMe').hidden=true;$('me').hidden=true;say('')}catch(e){say(e.message,'bad');if(e.auth)$('showMe').hidden=false}}
+async function load(){say('讀取組別…');try{const j=await call('groups');groups=j.groups||[];drawCat();$('form').hidden=false;$('done').hidden=true;['build','confirm','built'].forEach(i=>$(i).hidden=true);last=null;$('showMe').hidden=true;$('me').hidden=true;say('')}catch(e){say(e.message,'bad');if(e.auth)$('showMe').hidden=false}}
 async function myHash(){const sub=(liff.getDecodedIDToken()||{}).sub||'';const b=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(sub));
  $('hash').textContent=[...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join('');$('me').hidden=false}
+// ---- 建檔區 ----
+function kindOf(l){return l.cat==='產品'||l.cat==='A-原料'||l.cat==='B-半成品'?l.cat:(/^P[A-Z]{2}\d/.test(l.code)?'包材':'')}
+async function openBuild(){
+ $('build').hidden=true;$('manual').hidden=false;
+ if(!BUILD.api||!last||last.cat==='商品貨號')return;
+ if(!MENU){try{MENU=await call('menus',{},BUILD.api,'選單')}catch(e){return}}
+ const kind=kindOf(last),ty=MENU.types.filter(x=>x.applies===kind);
+ if(!kind||ty.length!==1)return;
+ $('manual').hidden=true;const prod=last.cat==='產品';
+ opt($('bType'),[[ty[0].code,ty[0].label]]);opt($('bUnit'),[['','請選']].concat(MENU.units.map(u=>[u.code,u.label])));
+ opt($('bSeries'),[['',prod?'請選':'不填']].concat(MENU.series.map(x=>[x.code,x.label])));
+ $('bSpuBox').hidden=!prod;['bName','bSpec','bOrigin','bSpu'].forEach(i=>$(i).value='');
+ $('build').hidden=false;checkB()}
+const txtOf=id=>{const e=$(id),o=e.options[e.selectedIndex];return o&&e.value?o.textContent:''};
+function bVals(){const prod=last.cat==='產品';return{code:last.code,takeRid:last.takeRid,name:$('bName').value.trim(),unit:$('bUnit').value,specInfo:$('bSpec').value.trim(),origin:$('bOrigin').value.trim(),series:$('bSeries').value,spu:prod?$('bSpu').value.trim():''}}
+function bOk(v){const bad=/[\x00-\x1f<>"'\\`]/;const prod=last.cat==='產品';
+ return !!v.name&&!bad.test(v.name)&&!bad.test(v.specInfo)&&!bad.test(v.origin)&&!!v.unit&&(!prod||(/^\d{3}-\d{3}$/.test(v.spu)&&!!v.series))}
+function checkB(){$('bPreview').disabled=busy||!last||!bOk(bVals())}
+function dl(el,rows){el.innerHTML='';rows.forEach(([k,v])=>{const a=document.createElement('dt'),b=document.createElement('dd');a.textContent=k;b.textContent=v||'（不填）';el.appendChild(a);el.appendChild(b)})}
+function rowsOf(v){const r=[['品項編碼',v.code],['品項名稱',v.name],['品項類型',txtOf('bType')],['單位',txtOf('bUnit')],['規格資訊',v.specInfo],['產地',v.origin],['系列名稱',txtOf('bSeries')]];if(last.cat==='產品')r.push(['商品貨號',v.spu]);return r}
+function preview(){const v=bVals();if(!bOk(v))return;dl($('pv'),rowsOf(v));$('build').hidden=true;$('confirm').hidden=false;say('')}
+async function build(){
+ if(busy)return;busy=true;$('bGo').disabled=true;say('建檔中…請不要關閉或重按。');const v=bVals();
+ try{const j=await call('build',Object.assign({rid:rid('b'+JSON.stringify(v))},v),BUILD.api,'建檔');
+  clearRid();dl($('bv'),rowsOf(v).concat([['主表列號',String(j.row)]]));
+  $('bNote').textContent=(j.msg?j.msg+' ':'')+'單價、成本與其他欄位請到 Ragic 補；發布開關為 No。';
+  $('confirm').hidden=true;$('done').hidden=true;$('built').hidden=false;say('已建到品項主表，並讀回確認。','ok');last=null}
+ catch(e){say(e.message,'bad')}
+ busy=false;$('bGo').disabled=false}
+
 function copyText(t,btn){navigator.clipboard.writeText(t).then(()=>{const o=btn.textContent;btn.textContent='已複製';setTimeout(()=>btn.textContent=o,1500)}).catch(()=>say('無法自動複製，請長按選取。','bad'))}
 
 $('cat').addEventListener('change',drawGrp);$('grp').addEventListener('change',drawNext);$('req').addEventListener('input',check);
-$('go').addEventListener('click',take);$('again').addEventListener('click',load);
+$('go').addEventListener('click',take);$('again').addEventListener('click',load);$('again2').addEventListener('click',load);
+['bName','bSpec','bOrigin','bSpu'].forEach(i=>$(i).addEventListener('input',checkB));['bUnit','bSeries'].forEach(i=>$(i).addEventListener('change',checkB));
+$('bPreview').addEventListener('click',preview);$('bGo').addEventListener('click',build);$('bBack').addEventListener('click',()=>{$('confirm').hidden=true;$('build').hidden=false});
 $('copy').addEventListener('click',()=>copyText($('code').textContent,$('copy')));
 $('copyHash').addEventListener('click',()=>copyText($('hash').textContent,$('copyHash')));
 $('showMe').addEventListener('click',myHash);
